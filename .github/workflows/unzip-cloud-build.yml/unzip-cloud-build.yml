@@ -1,0 +1,25 @@
+name: Unzip cloud build
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  unzip:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unzip and commit
+        run: |
+          set -e
+          unzip -o cloud-build.zip
+          rm -f cloud-build.zip
+          rm -f .github/workflows/unzip-cloud-build.yml
+          git config user.name "marcjunior77"
+          git config user.email "marcjunior77@yahoo.fr"
+          git add -A
+          git status --short
+          git commit -m "Add Handwriters iOS cloud build files" || echo "nothing to commit"
+          git push
