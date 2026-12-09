@@ -2190,7 +2190,9 @@ document.getElementById('pdf-btn').addEventListener('click', () => {
       const result = await worker.recognize(activeCanvas);
       await worker.terminate();
 
-      const text = result.data.text.trim();
+      // Normalise OCR output to all lowercase: Tesseract often returns
+      // mixed/alternating case on handwriting, which reads badly.
+      const text = result.data.text.trim().toLowerCase();
       if (text) {
         ocrOutput.textContent = text;
         ocrStatus.textContent = `✓ Done — ${text.split(/\s+/).filter(Boolean).length} words recognised.`;
