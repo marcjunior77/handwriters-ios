@@ -1187,7 +1187,7 @@
         <div id="page-shadow"></div>
         <div id="page-wrapper">
           <canvas id="drawing-canvas" width="816" height="1056"></canvas>
-          <div id="type-box" contenteditable="true" spellcheck="false" style="display:none" aria-label="Type on this page"></div>
+          <div id="type-box" contenteditable="true" inputmode="none" spellcheck="false" style="display:none" aria-label="Type on this page"></div>
           <div id="page-number-tag">1</div>
         </div>
         <div id="flip-leaf">
@@ -1305,7 +1305,7 @@
       <button id="ocr-modal-close" title="Close">✕</button>
     </div>
     <div id="ocr-status">Ready — press Convert to recognise the current page.</div>
-    <div id="ocr-output" contenteditable="true" spellcheck="false" lang="en" placeholder="Recognised text will appear here…"></div>
+    <div id="ocr-output" contenteditable="true" inputmode="none" spellcheck="false" lang="en" placeholder="Recognised text will appear here…"></div>
     <div id="ocr-modal-footer">
       <button class="ocr-action-btn" id="ocr-copy-btn">Copy Text</button>
       <button class="ocr-action-btn" id="ocr-kb-btn" style="background:#FFD700;color:#111">⌨ Keyboard</button>
@@ -2770,8 +2770,9 @@ function applyKbLangUI() {
     el.lang = kbLang;
     el.dir = L.dir;
   });
-  // Keep the device keyboard in the right language too when a field is focused
-  typeBox.setAttribute('inputmode', 'text');
+  // The smart keyboard panel is the input method: inputmode="none" keeps
+  // focus/caret in the field but stops the device keyboard appearing on top.
+  [typeBox, ocrOutEl].forEach(el => { if (el) el.setAttribute('inputmode', 'none'); });
   renderKbKeys();
 }
 
@@ -2781,7 +2782,12 @@ function setKbLang(code) {
     kbLangSel.value = kbLang;
     hideKbPanelOnly();
     const el = kbActiveEl();
-    if (el) { el.focus(); kbEnsureCaret(el); }
+    if (el) {
+      // Allow the device keyboard again, then (re)focus to summon it
+      el.setAttribute('inputmode', 'text');
+      if (document.activeElement === el) el.blur();
+      el.focus(); kbEnsureCaret(el);
+    }
     return;
   }
   if (!KB_LANGS[code]) return;
@@ -2872,6 +2878,16 @@ async function commitTypeBox() {
 
 function openKeyboard(target) {
   kbTarget = target || 'page';
+  // Suppress the device keyboard before focusing — the panel is the input
+  // method. If we are coming back from the CJK device-keyboard handoff,
+  // blur first so the native keyboard actually dismisses.
+  [typeBox, ocrOutEl].forEach(el => {
+    if (!el) return;
+    if (el.getAttribute('inputmode') !== 'none') {
+      el.setAttribute('inputmode', 'none');
+      if (document.activeElement === el) el.blur();
+    }
+  });
   kbPanel.classList.add('open');
   kbOpen = true;
   document.getElementById('kb-btn').classList.add('active');
