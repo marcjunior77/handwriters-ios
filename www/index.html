@@ -139,6 +139,18 @@
   .pen-btn.active { background: var(--gold-ghost); border-color: var(--gold-dim); }
   .pen-btn .dot { border-radius: 50%; background: var(--gold); }
 
+  /* writing calibration: stabilizer (0 = exact raw stylus path) */
+  #stabilizer-wrap {
+    display: flex; flex-direction: column; align-items: center; gap: 1px;
+    width: 46px; padding: 3px 0 1px;
+  }
+  #stabilizer-wrap label {
+    font-size: 7px; color: var(--gold-faint); font-weight: 600;
+    text-transform: uppercase; letter-spacing: 0.06em; cursor: pointer;
+  }
+  #stabilizer-slider { width: 42px; height: 14px; accent-color: var(--gold); cursor: pointer; }
+  #stabilizer-value { font-size: 8px; color: var(--gold-dim); line-height: 1; }
+
   /* ink colors */
   /* ink pairs */
   .ink-pair {
@@ -263,6 +275,11 @@
     background: var(--page);
     width: 816px; height: 1056px; /* 11" at 96dpi */
     cursor: crosshair;
+    /* Hand every stylus/finger sample to Pointer Events: no browser
+       scrolling, pinch-zoom or gesture handling may steal points. */
+    touch-action: none;
+    -webkit-user-select: none; user-select: none;
+    -webkit-touch-callout: none;
     border-radius: 2px;
   }
 
@@ -1088,6 +1105,15 @@
       <button class="pen-btn" data-size="0.75" title="0.75mm"><div class="dot" style="width:6px;height:6px"></div></button>
       <button class="pen-btn" data-size="0.90" title="0.90mm"><div class="dot" style="width:8px;height:8px"></div></button>
 
+      <!-- Calibration: 0 reproduces the exact raw stylus path; higher
+           values filter hand shake (slight smoothing/lag trade-off). -->
+      <div id="stabilizer-wrap" title="Writing stabilizer: 0 = exact stylus path, higher = smoother">
+        <label for="stabilizer-slider">Smooth</label>
+        <input type="range" id="stabilizer-slider" min="0" max="100" step="1" value="10"
+               aria-label="Writing stabilizer, 0 is exact stylus path">
+        <span id="stabilizer-value">10</span>
+      </div>
+
       <button class="tool-btn danger" id="erase-btn" title="Eraser (toggle)">
         <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 20H7L3 16l11-11 7 7-1 8z"/><line x1="6" y1="14" x2="14" y2="6"/></svg>
         Eraser
@@ -1686,38 +1712,212 @@ function updatePageNav() {
 }
 
 // ── DRAWING ──
-function getPos(e) {
-  const rect = canvas.getBoundingClientRect();
-  const scaleX = canvas.width / rect.width;
-  const scaleY = canvas.height / rect.height;
-  const src = e.touches ? e.touches[0] : e;
+// Precision writing engine (2026-12-17). Goal: reproduce exactly what the
+// user draws with the stylus, smoother but never distorted.
+//   * Pointer Events + getCoalescedEvents(): every high-frequency sample
+//     the digitizer reports is used, not just one point per frame.
+//     Predicted events are deliberately NOT used — they would draw ahead
+//     of the real stylus position.
+//   * Coordinates stay sub-pixel floats mapped from the displayed page to
+//     the 816x1056 page; nothing is rounded or snapped to a grid.
+//   * Midpoint quadratic Bézier segments: each segment is controlled by
+//     an actual sampled point and ends at the midpoint to the next actual
+//     point, so the curve hugs the real path (with coalesced samples the
+//     deviation is a fraction of a pixel) while removing segment corners.
+//     The stroke starts and is flushed to the exact raw start/end points.
+//   * Only near-duplicate points (< ~0.6px at the default setting) are
+//     filtered, and sharp direction changes are always kept, so corners,
+//     hooks and dots survive. The final point is always drawn exactly.
+//   * Width stays near the chosen pen size: speed (and real pen pressure,
+//     when the device reports it) modulate it only slightly, with a short
+//     taper at the start and on the final segment.
+//   * Stabilizer slider (default 10/100): 0 = exact raw path. Higher
+//     values blend each point toward the previous one to filter hand
+//     shake, at a small fidelity/lag cost the user chooses.
+// The page bitmap stays 816x1056: save/load, undo snapshots, PDF, OCR,
+// thumbnails and the type box all assume that size, and enlarging it
+// would multiply localStorage use. Sub-pixel coordinates still give the
+// full precision the bitmap can hold.
+function getPosFromClient(clientX, clientY, rect) {
+  const r = rect || canvas.getBoundingClientRect();
   return {
-    x: (src.clientX - rect.left) * scaleX,
-    y: (src.clientY - rect.top) * scaleY
+    x: (clientX - r.left) * (canvas.width / r.width),
+    y: (clientY - r.top) * (canvas.height / r.height)
   };
+}
+
+function getPos(e) {
+  const src = (e.touches && e.touches[0]) ||
+              (e.changedTouches && e.changedTouches[0]) || e;
+  return getPosFromClient(src.clientX, src.clientY);
 }
 
 const PEN_SCALE = 3.78; // mm to px at 96dpi ≈ 3.78px/mm
 
-function startDraw(e) {
-  e.preventDefault();
-  // Smart keyboard: while typing mode is on, a tap moves the typing box instead of drawing
-  if (typeof kbMode !== 'undefined' && kbMode) { placeTypeBoxAt(getPos(e)); return; }
-  drawing = true;
-  const {x, y} = getPos(e);
-  lastX = x; lastY = y;
+// ── Stabilizer calibration (persisted) ──
+let stabilizer = 10;
+try {
+  const savedStabilizer = parseInt(localStorage.getItem('hw_stabilizer'), 10);
+  if (!isNaN(savedStabilizer)) stabilizer = Math.max(0, Math.min(100, savedStabilizer));
+} catch (e) {}
+(function initStabilizerControl() {
+  const slider = document.getElementById('stabilizer-slider');
+  const label = document.getElementById('stabilizer-value');
+  if (!slider) return;
+  slider.value = stabilizer;
+  if (label) label.textContent = stabilizer;
+  slider.addEventListener('input', () => {
+    stabilizer = Math.max(0, Math.min(100, parseInt(slider.value, 10) || 0));
+    if (label) label.textContent = stabilizer;
+    try { localStorage.setItem('hw_stabilizer', String(stabilizer)); } catch (e) {}
+  });
+})();
 
+// ── Stroke state ──
+let activePointerId = null;   // pointer/touch id that owns the stroke
+let strokePoint = null;       // last accepted (possibly stabilized) point
+let strokeMid = null;         // last midpoint the curve has reached
+let strokeRaw = null;         // last exact raw point seen
+let strokeTime = 0;           // timestamp of last accepted point
+let strokeLength = 0;         // arc length so far (for start taper)
+let strokeWidth = 0;          // smoothed width factor state
+let strokeMoved = false;
+
+function strokeBaseWidth() {
+  return currentSize * PEN_SCALE * (erasing ? 8 : 1);
+}
+
+// Width for one segment: near the chosen size, subtly thinner when moving
+// fast (like a real pen), tapered over the first ~14px of the stroke.
+function segmentWidth(dist, dt, pressure, isPen, taperEnd) {
+  if (erasing) return strokeBaseWidth();
+  const speed = dt > 0 ? dist / dt : 0;              // page px per ms
+  let factor = 1.08 - Math.min(speed, 2.5) * 0.09;   // 1.08 slow → 0.855 fast
+  if (isPen && pressure > 0) {
+    factor *= 0.9 + Math.min(pressure, 1) * 0.2;     // real pressure, subtle
+  }
+  // Smooth width changes so thickness never jumps between segments.
+  strokeWidth += (factor - strokeWidth) * 0.35;
+  let w = currentSize * PEN_SCALE * strokeWidth;
+  if (strokeLength < 14) w *= 0.65 + 0.35 * (strokeLength / 14);
+  if (taperEnd) w *= 0.8;
+  return Math.max(w, 0.4);
+}
+
+function strokeSegment(from, control, to, width) {
+  ctx.beginPath();
+  ctx.moveTo(from.x, from.y);
+  if (control) ctx.quadraticCurveTo(control.x, control.y, to.x, to.y);
+  else ctx.lineTo(to.x, to.y);
+  ctx.globalCompositeOperation = erasing ? 'destination-out' : 'source-over';
+  ctx.strokeStyle = erasing ? 'rgba(0,0,0,1)' : currentColor;
+  ctx.lineWidth = width;
+  ctx.lineCap = 'round';
+  ctx.lineJoin = 'round';
+  ctx.stroke();
+}
+
+function drawDot(pt) {
+  ctx.beginPath();
+  ctx.arc(pt.x, pt.y, Math.max(strokeBaseWidth() * 0.34, 0.35), 0, Math.PI * 2);
+  ctx.globalCompositeOperation = erasing ? 'destination-out' : 'source-over';
+  ctx.fillStyle = erasing ? 'rgba(0,0,0,1)' : currentColor;
+  ctx.fill();
+}
+
+// Feed one raw sample into the stroke. Returns true if ink was laid.
+function addStrokePoint(raw, time, pressure, isPen, force) {
+  strokeRaw = raw;
+  const dx = raw.x - strokePoint.x, dy = raw.y - strokePoint.y;
+  const dist = Math.hypot(dx, dy);
+
+  // Distance filter: drop only near-duplicates (jitter), keep detail.
+  // A sharp turn is always kept so corners/hooks are never cut.
+  const minDist = 0.35 + (stabilizer / 100) * 2.4;
+  if (!force && dist < minDist) {
+    if (dist < 0.3 || !strokeMoved) return false;
+    const px = strokePoint.x - strokeMid.x, py = strokePoint.y - strokeMid.y;
+    const prevLen = Math.hypot(px, py);
+    if (prevLen < 0.3) return false;
+    const cos = (px * dx + py * dy) / (prevLen * dist);
+    if (cos > 0.45) return false; // gentle direction: safe to skip
+  }
+  if (dist === 0) return false;
+
+  // Stabilizer blend (0 = exact raw point). Fast movement overrides the
+  // blend so the ink never lags behind a quick stroke.
+  let pt = raw;
+  if (stabilizer > 0 && !force) {
+    const alpha = Math.max(1 - (stabilizer / 100) * 0.55, Math.min(1, dist / 36));
+    pt = {
+      x: strokePoint.x + dx * alpha,
+      y: strokePoint.y + dy * alpha
+    };
+  }
+
+  const segDist = Math.hypot(pt.x - strokePoint.x, pt.y - strokePoint.y);
+  const dt = Math.max(time - strokeTime, 0.01);
+  const mid = { x: (strokePoint.x + pt.x) / 2, y: (strokePoint.y + pt.y) / 2 };
+  const width = segmentWidth(segDist, dt, pressure, isPen, false);
+  strokeSegment(strokeMid, strokePoint, mid, width);
+
+  strokeLength += segDist;
+  strokeMid = mid;
+  strokePoint = pt;
+  strokeTime = time;
+  strokeMoved = true;
+  lastX = pt.x; lastY = pt.y;
+  return true;
+}
+
+// Finish exactly on the raw end point (no smoothing past it, no shortfall).
+function flushStroke(raw, time, pressure, isPen) {
+  if (!strokePoint) return;
+  const end = raw || strokeRaw || strokePoint;
+  const dist = Math.hypot(end.x - strokePoint.x, end.y - strokePoint.y);
+  if (dist > 0.01) {
+    const dt = Math.max((time || strokeTime) - strokeTime, 0.01);
+    const width = segmentWidth(dist, dt, pressure, isPen, strokeMoved);
+    // Curve through the last accepted point, landing on the exact end.
+    strokeSegment(strokeMid, strokePoint, end, width);
+    lastX = end.x; lastY = end.y;
+  }
+}
+
+function beginStroke(pt, time) {
+  drawing = true;
+  lastX = pt.x; lastY = pt.y;
   if (activeShape) {
-    shapeStartX = x; shapeStartY = y;
+    shapeStartX = pt.x; shapeStartY = pt.y;
     preShapeSnapshot = canvas.toDataURL();
     undoStacks[activeBook][activePage].push(preShapeSnapshot);
     if (undoStacks[activeBook][activePage].length > 30) undoStacks[activeBook][activePage].shift();
     return;
   }
-
   // Push undo snapshot before freehand stroke
   undoStacks[activeBook][activePage].push(canvas.toDataURL());
   if (undoStacks[activeBook][activePage].length > 30) undoStacks[activeBook][activePage].shift();
+
+  strokePoint = pt;
+  strokeMid = pt;
+  strokeRaw = pt;
+  strokeTime = time;
+  strokeLength = 0;
+  strokeWidth = 1;
+  strokeMoved = false;
+  drawDot(pt); // a tap is a dot, exactly where the stylus landed
+  markDirty();
+}
+
+function finishStroke(raw, time, pressure, isPen) {
+  if (!drawing) return;
+  if (!activeShape) flushStroke(raw, time, pressure, isPen);
+  drawing = false;
+  activePointerId = null;
+  strokePoint = strokeMid = strokeRaw = null;
+  ctx.globalCompositeOperation = 'source-over';
+  preShapeSnapshot = null;
+  markDirty();
 }
 
 function drawShapePreview(x, y) {
@@ -1756,50 +1956,70 @@ function drawShapePreview(x, y) {
   img.src = preShapeSnapshot;
 }
 
+function startDraw(e) {
+  e.preventDefault();
+  // Smart keyboard: while typing mode is on, a tap moves the typing box instead of drawing
+  if (typeof kbMode !== 'undefined' && kbMode) { placeTypeBoxAt(getPos(e)); return; }
+  if (drawing) return; // one stylus/finger owns the stroke; ignore palm/extra touches
+  if (e.pointerType === 'mouse' && e.button !== 0) return;
+  activePointerId = (e.pointerId !== undefined) ? e.pointerId : 'fallback';
+  if (e.pointerId !== undefined && canvas.setPointerCapture) {
+    try { canvas.setPointerCapture(e.pointerId); } catch (err) {}
+  }
+  beginStroke(getPos(e), e.timeStamp || performance.now());
+}
+
 function doDraw(e) {
   if (!drawing) return;
+  if (e.pointerId !== undefined && e.pointerId !== activePointerId) return;
   e.preventDefault();
-  const {x, y} = getPos(e);
-
-  if (activeShape) {
-    drawShapePreview(x, y);
-    markDirty();
-    return;
+  const rect = canvas.getBoundingClientRect();
+  // Every sample the digitizer captured since the last frame.
+  let samples = [e];
+  if (e.getCoalescedEvents) {
+    const coalesced = e.getCoalescedEvents();
+    if (coalesced && coalesced.length) samples = coalesced;
   }
-
-  ctx.beginPath();
-  ctx.moveTo(lastX, lastY);
-  ctx.lineTo(x, y);
-  if (erasing) {
-    ctx.globalCompositeOperation = 'destination-out';
-    ctx.strokeStyle = 'rgba(0,0,0,1)';
-    ctx.lineWidth = currentSize * PEN_SCALE * 8;
-  } else {
-    ctx.globalCompositeOperation = 'source-over';
-    ctx.strokeStyle = currentColor;
-    ctx.lineWidth = currentSize * PEN_SCALE;
+  if (activeShape) samples = [samples[samples.length - 1]];
+  let drew = false;
+  for (const s of samples) {
+    const pt = getPosFromClient(s.clientX, s.clientY, rect);
+    if (activeShape) {
+      drawShapePreview(pt.x, pt.y);
+      drew = true;
+    } else if (addStrokePoint(pt, s.timeStamp || e.timeStamp || performance.now(),
+                               s.pressure || 0, s.pointerType === 'pen', false)) {
+      drew = true;
+    }
   }
-  ctx.lineCap = 'round';
-  ctx.lineJoin = 'round';
-  ctx.stroke();
-  lastX = x; lastY = y;
-  markDirty();
+  if (drew) markDirty();
 }
 
 function endDraw(e) {
   if (!drawing) return;
-  drawing = false;
-  ctx.globalCompositeOperation = 'source-over';
-  preShapeSnapshot = null;
+  if (e && e.pointerId !== undefined && e.pointerId !== activePointerId) return;
+  const cancelled = e && /cancel$/.test(e.type || '');
+  const pt = (e && !cancelled) ? getPos(e) : null;
+  finishStroke(pt, e ? (e.timeStamp || performance.now()) : performance.now(),
+               e ? (e.pressure || 0) : 0, !!(e && e.pointerType === 'pen'));
 }
 
-canvas.addEventListener('mousedown', startDraw);
-canvas.addEventListener('mousemove', doDraw);
-canvas.addEventListener('mouseup', endDraw);
-canvas.addEventListener('mouseleave', endDraw);
-canvas.addEventListener('touchstart', startDraw, {passive: false});
-canvas.addEventListener('touchmove', doDraw, {passive: false});
-canvas.addEventListener('touchend', endDraw);
+if (window.PointerEvent) {
+  canvas.addEventListener('pointerdown', startDraw);
+  canvas.addEventListener('pointermove', doDraw);
+  canvas.addEventListener('pointerup', endDraw);
+  canvas.addEventListener('pointercancel', endDraw);
+} else {
+  // Fallback for browsers without Pointer Events.
+  canvas.addEventListener('mousedown', startDraw);
+  canvas.addEventListener('mousemove', doDraw);
+  canvas.addEventListener('mouseup', endDraw);
+  canvas.addEventListener('mouseleave', endDraw);
+  canvas.addEventListener('touchstart', startDraw, {passive: false});
+  canvas.addEventListener('touchmove', doDraw, {passive: false});
+  canvas.addEventListener('touchend', endDraw);
+  canvas.addEventListener('touchcancel', endDraw);
+}
 
 // ── TOOLBAR WIRING ──
 document.querySelectorAll('.pen-btn').forEach(btn => {
